@@ -1,7 +1,8 @@
 // Установка: каждый пакет скачивается и сразу распаковывается в своей задаче.
-// Локальные .deb ставятся без сети. После установки запускаются триггеры.
-// Кэш .deb переиспользуется только после проверки sha256.
+// Локальные .deb и .akg ставятся без сети. После установки запускаются триггеры.
+// Кэш пакетов переиспользуется только после проверки sha256.
 // Прогресс: см. progress.rs, тайминги этапов печатаются в конце.
+// Пакеты akgur (.akg): см. akgur.rs. Хеш из индекса проверяется всегда, кроме --skip-hash.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Permissions};
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
+use crate::akgur;
 use crate::db::*;
 use crate::deb::*;
 use crate::excache;
@@ -161,6 +163,15 @@ fn cache_valid(p: &Path, size: u64, want: &str) -> bool {
     sha256_file(p).map_or(false, |h| h == want)
 }
 
+/// .deb или .akg по расширению файла.
+fn prepare_any(p: &Path) -> R<Pkg> {
+    if p.extension().map_or(false, |x| x == "akg") {
+        akgur::prepare(p)
+    } else {
+        prepare(p)
+    }
+}
+
 // ------------------------------------------------------------ transaction
 
 #[derive(Clone, Copy, PartialEq)]
@@ -241,6 +252,8 @@ fn remove_old_files(
 
 fn write_info(cfg: &Cfg, pkg: &Pkg, tmpci: &Path, ex: &Extracted) -> R<()> {
     let info = cfg.info();
+    // на чистом корне (AKG_ROOT) каталога info ещё нет
+    fs::create_dir_all(&info).map_err(|e| format!("{}: {e}", info.display()))?;
     const KNOWN: &[&str] = &[
         "conffiles", "preinst", "postinst", "prerm", "postrm", "triggers", "shlibs", "symbols",
         "config", "templates",
@@ -558,19 +571,43 @@ fn scan_cache(entries: &[Entry], archives: &Path, jobs: usize) -> HashSet<String
 
 pub fn run_install(cfg: &Cfg, mut reqs: Vec<Request>, locals: Vec<PathBuf>, upgrade_all: bool) -> R<i32> {
     let need_index = upgrade_all || !reqs.is_empty();
-    let idx: Option<Index> =
+    let mut idx: Option<Index> =
         if need_index { Some(Index::load(Path::new(&cfg.prefix), &arch())?) } else { None };
     let _lock = lock_db(cfg)?;
     let mut db = StatusDb::load(&cfg.admin().join("status"))?;
     incorporate_updates(cfg, &mut db)?;
     let inst = db.installed();
+    let my_arch = arch();
 
-    // локальные .deb
+    // akgur: пакеты каталога подмешиваются в индекс. Берём их, если такого имени нет в Termux
+    // или пакет выбран явно (akgur/<имя>, ответ 2 на вопрос) или уже установлен из akgur.
+    if let Some(ix) = idx.as_mut() {
+        if let Some(ak) = akgur::load(Path::new(&cfg.prefix), &my_arch) {
+            let mut forced = akgur::forced();
+            for n in inst.keys() {
+                if db.get(n).and_then(|s| field(s, "Akg-Source")).as_deref() == Some("akgur") {
+                    forced.insert(n.clone());
+                }
+            }
+            akgur::merge(ix, &ak, &forced);
+            if upgrade_all {
+                for n in &ak.yanked {
+                    if forced.contains(n) && inst.contains_key(n) {
+                        eprintln!(
+                            "{} {n} is yanked in akgur (withdrawn by its maintainer); consider removing it",
+                            paint("33", "warning:")
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // локальные .deb и .akg
     let mut local_pkgs: Vec<Pkg> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let my_arch = arch();
     for p in &locals {
-        let pkg = prepare(p)?;
+        let pkg = prepare_any(p)?;
         if !arch_ok(&pkg.arch, &my_arch) {
             return Err(format!(
                 "{}: architecture '{}' does not match this device ('{}')",
@@ -619,7 +656,8 @@ pub fn run_install(cfg: &Cfg, mut reqs: Vec<Request>, locals: Vec<PathBuf>, upgr
     println!("{} package(s):", n + local_pkgs.len());
     for e in &entries {
         let tag = if inst.contains_key(&e.name) { "upgrade" } else { "new" };
-        println!("  {} {} [{}]", paint("1;32", &e.name), e.vstr, tag);
+        let src = if akgur::is_akgur(e) { " (akgur)" } else { "" };
+        println!("  {} {} [{}]{}", paint("1;32", &e.name), e.vstr, tag, src);
     }
     for p in &local_pkgs {
         let tag = if inst.contains_key(&p.name) { "upgrade" } else { "new" };
@@ -658,6 +696,15 @@ pub fn run_install(cfg: &Cfg, mut reqs: Vec<Request>, locals: Vec<PathBuf>, upgr
         return Ok(1);
     }
 
+    // --skip-hash: только для akgur, только с ответом "yes" в терминале
+    let ak_names: Vec<String> =
+        entries.iter().filter(|e| akgur::is_akgur(e)).map(|e| e.name.clone()).collect();
+    let skip_hash = !ak_names.is_empty() && akgur::SKIP_HASH.load(Ordering::Relaxed);
+    if skip_hash && !akgur::confirm_skip_hash(&ak_names) {
+        println!("Aborted.");
+        return Ok(1);
+    }
+
     let dl_only = DOWNLOAD_ONLY.load(Ordering::Relaxed);
     let owners = Arc::new(load_owners(cfg));
     let t0 = Instant::now();
@@ -689,10 +736,13 @@ pub fn run_install(cfg: &Cfg, mut reqs: Vec<Request>, locals: Vec<PathBuf>, upgr
             let sem = sem.clone();
             let sh = sh.clone();
             let cached = cached.clone();
+            let my_arch_t = my_arch.clone();
 
             let h = tokio::spawn(async move {
                 let _permit = sem.acquire().await.expect("sem closed");
 
+                let is_ak = akgur::is_akgur(&e);
+                let no_hash = is_ak && skip_hash;
                 let fname = e.filename.rsplit('/').next().unwrap_or("").to_string();
                 if fname.is_empty() || fname == "." || fname == ".." {
                     return Err(format!("{}: bad filename in package index", e.name));
@@ -707,15 +757,26 @@ pub fn run_install(cfg: &Cfg, mut reqs: Vec<Request>, locals: Vec<PathBuf>, upgr
                 if !cached.contains(&e.name) {
                     let _ = fs::remove_file(&dst);
                     let job = Job {
-                        url: format!("{}/{}", e.uri.trim_end_matches('/'), e.filename),
+                        url: if is_ak {
+                            akgur::url_of(&e)
+                        } else {
+                            format!("{}/{}", e.uri.trim_end_matches('/'), e.filename)
+                        },
                         dest: dst.clone(),
-                        size: e.size,
-                        sha256: Some(want.clone()),
+                        size: if no_hash { 0 } else { e.size },
+                        sha256: if no_hash { None } else { Some(want.clone()) },
+                        strict: is_ak,
                     };
                     for attempt in 0..3u64 {
                         match net::download_one(&job, sh.dl_bytes.clone()).await {
                             Ok(()) => break,
                             Err(err) if attempt == 2 => {
+                                if is_ak && err.contains("mismatch") {
+                                    return Err(format!(
+                                        "{}: the file does not match the hash in the akgur index ({err}), package rejected (--skip-hash overrides this, at your own risk)",
+                                        e.name
+                                    ));
+                                }
                                 return Err(format!("{}: {err}", e.name));
                             }
                             Err(_) => {
@@ -730,6 +791,13 @@ pub fn run_install(cfg: &Cfg, mut reqs: Vec<Request>, locals: Vec<PathBuf>, upgr
                     return Ok(None);
                 }
 
+                // ключ кэша распаковки: настоящий sha256 файла (при --skip-hash считаем сами)
+                let key = if no_hash {
+                    sha256_file(&dst).map_err(|x| format!("{}: {x}", e.name))?
+                } else {
+                    want.clone()
+                };
+
                 let cfg_local = Cfg {
                     root: cfg_root,
                     prefix: cfg_prefix,
@@ -739,8 +807,17 @@ pub fn run_install(cfg: &Cfg, mut reqs: Vec<Request>, locals: Vec<PathBuf>, upgr
                     force_overwrite: force,
                     no_scripts: true,
                 };
-                let pkg = prepare(&dst).map_err(|err| format!("{}: {err}", e.name))?;
-                let ex = excache::extract_cached(&cfg_local, &pkg, &owners, &want)
+                let prepared = if is_ak { akgur::prepare(&dst) } else { prepare(&dst) };
+                let pkg = prepared.map_err(|err| format!("{}: {err}", e.name))?;
+                if is_ak
+                    && (pkg.name != e.name || pkg.version != e.vstr || !arch_ok(&pkg.arch, &my_arch_t))
+                {
+                    return Err(format!(
+                        "{}: package contents do not match the akgur index (name, version or architecture differ)",
+                        e.name
+                    ));
+                }
+                let ex = excache::extract_cached(&cfg_local, &pkg, &owners, &key)
                     .map_err(|err| format!("{}: {err}", e.name))?;
                 sh.ex_bytes.fetch_add(e.size, Ordering::Relaxed);
                 sh.ex_done.fetch_add(1, Ordering::Relaxed);
@@ -792,7 +869,7 @@ pub fn run_install(cfg: &Cfg, mut reqs: Vec<Request>, locals: Vec<PathBuf>, upgr
         return Ok(0);
     }
 
-    // локальные .deb распаковываем здесь (сеть не нужна)
+    // локальные .deb и .akg распаковываем здесь (сеть не нужна)
     for (i, pkg) in local_pkgs.into_iter().enumerate() {
         match extract_data(cfg, &pkg, &owners) {
             Ok(ex) => {
@@ -811,6 +888,32 @@ pub fn run_install(cfg: &Cfg, mut reqs: Vec<Request>, locals: Vec<PathBuf>, upgr
     }
     rend.finish();
     tm.fetch = t0.elapsed();
+
+    // пакеты akgur со скриптами: показываем и спрашиваем до того, как что-то запустится
+    let scripted: Vec<(String, Vec<String>)> = pkgs
+        .iter()
+        .filter_map(|(p, _)| {
+            let t = akgur::script_list(p);
+            if t.is_empty() {
+                None
+            } else {
+                Some((p.name.clone(), t))
+            }
+        })
+        .collect();
+    if !scripted.is_empty() && cfg.scripts_enabled() {
+        println!("These akgur packages run scripts on install or removal:");
+        for (nm, t) in &scripted {
+            println!("  {} ({})", paint("1;33", nm), t.join(", "));
+        }
+        if !cfg.yes && !akgur::confirm_scripts() {
+            for (_, x) in &pkgs {
+                cleanup_new(x);
+            }
+            println!("Aborted.");
+            return Ok(1);
+        }
+    }
 
     let mut recs: Vec<Rec> = pkgs
         .into_iter()
