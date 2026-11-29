@@ -1,4 +1,6 @@
 // Загрузчик на tokio + reqwest. Только HTTP/HTTPS.
+// Для akgur используется отдельный клиент: редиректы разрешены только на github.com
+// и *.githubusercontent.com.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -8,6 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures::StreamExt;
+use reqwest::header::{ETAG, IF_NONE_MATCH};
 use sha2::{Digest, Sha256};
 
 use crate::util::*;
@@ -17,9 +20,12 @@ pub struct Job {
     pub dest: PathBuf,
     pub size: u64,
     pub sha256: Option<String>,
+    /// true: файл из akgur, редиректы только на GitHub
+    pub strict: bool,
 }
 
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static STRICT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
@@ -33,8 +39,37 @@ fn client() -> &'static reqwest::Client {
     })
 }
 
+fn github_host(host: &str) -> bool {
+    host == "github.com" || host == "githubusercontent.com" || host.ends_with(".githubusercontent.com")
+}
+
+fn strict_client() -> &'static reqwest::Client {
+    STRICT_CLIENT.get_or_init(|| {
+        let policy = reqwest::redirect::Policy::custom(|attempt| {
+            let ok = attempt.url().scheme() == "https"
+                && attempt.url().host_str().map_or(false, |h| github_host(h));
+            if attempt.previous().len() >= 6 {
+                attempt.error("too many redirects")
+            } else if ok {
+                attempt.follow()
+            } else {
+                attempt.error("redirect to a host that is not GitHub")
+            }
+        });
+        reqwest::Client::builder()
+            .user_agent(UA)
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(300))
+            .pool_max_idle_per_host(16)
+            .redirect(policy)
+            .build()
+            .expect("failed to build reqwest client")
+    })
+}
+
 async fn fetch_http(job: &Job, bytes: &AtomicU64) -> Result<(), String> {
-    let resp = client()
+    let c = if job.strict { strict_client() } else { client() };
+    let resp = c
         .get(&job.url)
         .send()
         .await
@@ -89,6 +124,7 @@ pub fn download_file(url: &str, dest: &Path) -> R<()> {
         dest: dest.to_path_buf(),
         size: 0,
         sha256: None,
+        strict: false,
     };
     let bytes = AtomicU64::new(0);
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -114,5 +150,44 @@ pub fn fetch_bytes(url: &str) -> R<Vec<u8>> {
         }
         let b = resp.bytes().await.map_err(|e| format!("{url}: {e}"))?;
         Ok(b.to_vec())
+    })
+}
+
+/// Условная загрузка небольшого файла (индекс akgur). Ok(None): не изменился (304).
+/// Возвращает данные и новый ETag.
+pub fn fetch_conditional(
+    url: &str,
+    etag: Option<&str>,
+    max: u64,
+) -> R<Option<(Vec<u8>, Option<String>)>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let mut req = strict_client().get(url);
+        if let Some(t) = etag {
+            req = req.header(IF_NONE_MATCH, t);
+        }
+        let resp = req.send().await.map_err(|e| format!("{url}: {e}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(format!("{url}: HTTP {}", resp.status()));
+        }
+        if resp.content_length().map_or(false, |n| n > max) {
+            return Err(format!("{url}: file is too large"));
+        }
+        let new_etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let b = resp.bytes().await.map_err(|e| format!("{url}: {e}"))?;
+        if b.len() as u64 > max {
+            return Err(format!("{url}: file is too large"));
+        }
+        Ok(Some((b.to_vec(), new_etag)))
     })
 }
