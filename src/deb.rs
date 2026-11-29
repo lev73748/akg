@@ -1,4 +1,5 @@
 // Формат .deb: ar, control.tar.*, data.tar.*; распаковка в .dpkg-new + md5 на лету.
+// Формат .akg (akgur): tar + zstd, файлы лежат относительно $PREFIX.
 // Безопасность: пути валидируются до записи (без "..", только внутри prefix,
 // реальный путь родителя не должен выходить за prefix через симлинки).
 
@@ -13,6 +14,11 @@ use rayon::prelude::*;
 
 use crate::db::{Cfg, Control};
 use crate::util::*;
+
+/// Каталоги верхнего уровня в .akg (кроме scripts/ и Akg.toml).
+pub const AKG_DIRS: &[&str] = &[
+    "bin", "etc", "include", "lib", "libexec", "opt", "sbin", "share", "var",
+];
 
 struct ArMember {
     name: String,
@@ -72,6 +78,15 @@ fn open_member(path: &Path, m: &ArMember) -> R<Box<dyn Read>> {
     }
 }
 
+/// Поток распакованного tar из файла .akg (zstd).
+pub fn open_akg(path: &Path) -> R<Box<dyn Read>> {
+    let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let br = io::BufReader::with_capacity(256 * 1024, f);
+    let d = zstd::stream::read::Decoder::with_buffer(br)
+        .map_err(|e| format!("{}: not a zstd file: {e}", path.display()))?;
+    Ok(Box::new(d))
+}
+
 pub struct Pkg {
     pub name: String,
     pub version: String,
@@ -81,6 +96,8 @@ pub struct Pkg {
     pub files: HashMap<String, Vec<u8>>,
     pub conffiles: Vec<String>,
     pub replaces: HashSet<String>,
+    /// true: пакет .akg (tar + zstd, пути относительно $PREFIX)
+    pub akg: bool,
 }
 
 /// Имя пакета попадает в пути info/<name>.* и tmp.ci/<name>, поэтому строго:
@@ -177,6 +194,7 @@ pub fn prepare(path: &Path) -> R<Pkg> {
         files,
         conffiles,
         replaces,
+        akg: false,
     })
 }
 
@@ -204,7 +222,7 @@ pub struct Extracted {
 }
 
 /// Нормализует путь из архива в "/a/b". Любой компонент ".." (или NUL) — ошибка.
-fn norm_name(raw: &str) -> R<String> {
+pub fn norm_name(raw: &str) -> R<String> {
     let mut parts: Vec<&str> = Vec::new();
     for c in raw.split('/') {
         match c {
@@ -219,6 +237,44 @@ fn norm_name(raw: &str) -> R<String> {
     } else {
         Ok(format!("/{}", parts.join("/")))
     }
+}
+
+/// Симлинк в .akg: цель только относительная и не выходит за корень пакета.
+/// `rel` — путь самой ссылки в архиве вида "/bin/x".
+pub fn akg_symlink_ok(rel: &str, target: &str) -> R<()> {
+    if target.starts_with('/') {
+        return Err(format!(
+            "{rel}: absolute symlink targets are not allowed in a .akg ({target})"
+        ));
+    }
+    let mut parts: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
+    parts.pop(); // имя самой ссылки
+    for c in target.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(format!("{rel}: symlink escapes the package ({target})"));
+                }
+            }
+            c => parts.push(c),
+        }
+    }
+    Ok(())
+}
+
+/// Куда ставится запись из .akg. Ok(None): запись служебная (Akg.toml, scripts/), не ставится.
+fn akg_target(cfg: &Cfg, rel: &str) -> R<Option<String>> {
+    if rel == "/Akg.toml" || rel == "/scripts" || rel.starts_with("/scripts/") {
+        return Ok(None);
+    }
+    let top = rel[1..].split('/').next().unwrap_or("");
+    if !AKG_DIRS.contains(&top) {
+        return Err(format!(
+            "{rel}: top-level directory '{top}' is not allowed in a .akg"
+        ));
+    }
+    Ok(Some(format!("{}{}", cfg.prefix.trim_end_matches('/'), rel)))
 }
 
 fn under_prefix(cfg: &Cfg, name: &str) -> bool {
@@ -322,12 +378,16 @@ fn extract_inner(
     ex: &mut Extracted,
 ) -> R<()> {
     let canon_pre = canon_prefix(cfg)?;
-    let members = ar_members(&pkg.path)?;
-    let m = members
-        .iter()
-        .find(|m| m.name.starts_with("data.tar"))
-        .ok_or_else(|| "no data.tar member".to_string())?;
-    let rd = open_member(&pkg.path, m)?;
+    let rd: Box<dyn Read> = if pkg.akg {
+        open_akg(&pkg.path)?
+    } else {
+        let members = ar_members(&pkg.path)?;
+        let m = members
+            .iter()
+            .find(|m| m.name.starts_with("data.tar"))
+            .ok_or_else(|| "no data.tar member".to_string())?;
+        open_member(&pkg.path, m)?
+    };
     let mut archive = tar::Archive::new(rd);
     let mut md5s: HashMap<String, String> = HashMap::new();
     let mut last_parent = PathBuf::new();
@@ -340,17 +400,32 @@ fn extract_inner(
             .map_err(|x| x.to_string())?
             .to_string_lossy()
             .into_owned();
-        let name = norm_name(&raw)?;
-        if name.is_empty() {
+        let rel = norm_name(&raw)?;
+        if rel.is_empty() {
             continue;
         }
         let et = e.header().entry_type();
+        // .akg: пути лежат относительно $PREFIX, служебные записи не ставятся
+        let name = if pkg.akg {
+            if !et.is_dir() && !rel[1..].contains('/') && rel != "/Akg.toml" {
+                return Err(format!("unexpected file at the .akg root: {rel}"));
+            }
+            match akg_target(cfg, &rel)? {
+                Some(n) => n,
+                None => continue,
+            }
+        } else {
+            rel.clone()
+        };
         if !allowed(cfg, &name, et.is_dir()) {
             return Err(format!(
                 "refusing to write outside the install prefix: {name}"
             ));
         }
         let mode = e.header().mode().unwrap_or(0o644) & 0o7777;
+        if pkg.akg && mode & 0o6000 != 0 {
+            return Err(format!("{rel}: setuid/setgid bits are not allowed in a .akg"));
+        }
         let mtime = e.header().mtime().unwrap_or(0);
         let fsp = cfg.fs(&name);
 
@@ -444,6 +519,9 @@ fn extract_inner(
             if link.is_empty() || link.contains('\0') {
                 return Err(format!("bad symlink target for {name}"));
             }
+            if pkg.akg {
+                akg_symlink_ok(&rel, &link)?;
+            }
             if let Some(p) = fsp.parent() {
                 if p != last_parent {
                     check_inside(&canon_pre, p)?;
@@ -473,6 +551,9 @@ fn extract_inner(
                 pending: true,
             });
         } else if et.is_hard_link() {
+            if pkg.akg {
+                return Err(format!("{rel}: hard links are not allowed in a .akg"));
+            }
             let link = e
                 .link_name()
                 .map_err(|x| x.to_string())?
@@ -511,6 +592,9 @@ fn extract_inner(
                 pending: true,
             });
         } else {
+            if pkg.akg {
+                return Err(format!("{rel}: special files are not allowed in a .akg"));
+            }
             eprintln!("{} skipping special file {}", paint("33", "warning:"), name);
         }
     }
@@ -596,6 +680,7 @@ mod tests {
             files: HashMap::new(),
             conffiles: Vec::new(),
             replaces: HashSet::new(),
+            akg: false,
         }
     }
 
@@ -616,6 +701,26 @@ mod tests {
         assert!(!valid_pkg_name("a/b"));
         assert!(!valid_pkg_name(""));
         assert!(!valid_pkg_name(".hidden"));
+    }
+
+    #[test]
+    fn akg_symlinks() {
+        assert!(akg_symlink_ok("/bin/x", "../lib/y").is_ok());
+        assert!(akg_symlink_ok("/bin/x", "y").is_ok());
+        assert!(akg_symlink_ok("/bin/x", "../../etc/passwd").is_err());
+        assert!(akg_symlink_ok("/bin/x", "/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn akg_targets() {
+        let cfg = cfg_in(Path::new("/tmp/none"));
+        assert_eq!(
+            akg_target(&cfg, "/bin/tool").unwrap(),
+            Some(format!("{PRE}/bin/tool"))
+        );
+        assert_eq!(akg_target(&cfg, "/Akg.toml").unwrap(), None);
+        assert_eq!(akg_target(&cfg, "/scripts/a.postinst").unwrap(), None);
+        assert!(akg_target(&cfg, "/root/x").is_err());
     }
 
     #[test]

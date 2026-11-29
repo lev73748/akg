@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+mod akgur;
 mod bench;
 mod db;
 mod deb;
@@ -17,7 +18,7 @@ mod util;
 mod version;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use db::Cfg;
@@ -29,19 +30,20 @@ fn help() {
 
 {}
   akg [options] <command> [args]
-  akg -f <file.deb>
+  akg -f <file.deb|file.akg>
 
 {}
   -y, --yes             assume yes
   -j, --jobs N          parallel downloads
-  -f, --file PATH       install a local .deb (path or URL), can be repeated
+  -f, --file PATH       install a local .deb or .akg (path or URL), can be repeated
   -r, --repo URL        use this repository instead of sources.list, can be repeated
                         e.g. mirror.yandex.ru/mirrors/termux/termux-main
                         or a direct link to a .deb file
       --suite NAME      repository suite (default: stable)
       --comp NAME       repository component (default: main)
       --no-verify       skip Release signature check
-      --download-only   only download .deb files
+      --skip-hash       install akgur packages without the hash check (asks for 'yes')
+      --download-only   only download package files
       --dry-run         show the plan only
       --no-scripts      do not run maintainer scripts
       --no-triggers     do not run triggers
@@ -50,20 +52,22 @@ fn help() {
   -h, --help            this help
 
 {}
-  update                refresh package index
-  install <pkgs|files>  install packages, .deb files or .deb URLs  [i, add]
+  update                refresh package indexes (Termux repositories and akgur)
+  install <pkgs|files>  install packages, .deb/.akg files or URLs  [i, add]
+                        akgur/<name> installs from akgur
   reinstall <pkgs>      reinstall                        [rei]
   upgrade               upgrade all packages             [up, upg]
   uninstall <pkgs>      remove + unused dependencies     [remove, rm]
   purge <pkgs>          remove with config files
   autoremove            remove unused dependencies
   fix-broken            repair half-installed / unconfigured packages [fix]
-  search <query>        search                           [se]
+  search <query>        search (akgur packages are marked)  [se]
   show <pkgs>           package info                     [sh, info]
   files <pkg>           files of installed package       [f]
   list                  all available packages           [list-all]
   list-installed        installed packages
-  clean                 delete cached .deb files
+  pack <dir> [-o file]  build a .akg package from a directory with Akg.toml
+  clean                 delete cached package files
   bench                 test mirrors (ping, speed) and choose the default
   add-repo <links|file> add repositories (main, root, x11 ...), signature checked
   repo-choice           choose the default repository from a list
@@ -103,7 +107,70 @@ fn installed_tag(
     }
 }
 
-// Локальный путь или ссылка на .deb -> путь к файлу на диске.
+// Имя пакета и его источник: "python/termux-main" или "mytool (akgur)".
+fn head_of(e: &repo::Entry) -> String {
+    if akgur::is_akgur(e) {
+        format!("{} (akgur)", paint("1;32", &e.name))
+    } else {
+        format!("{}/{}", paint("1;32", &e.name), akgur::source_label(e))
+    }
+}
+
+// Насколько запись подходит под запрос: 0 лучше всего, None — не подходит.
+fn match_score(e: &repo::Entry, terms: &[String]) -> Option<u8> {
+    let name = e.name.to_lowercase();
+    let desc = e.desc.to_lowercase();
+    let mut worst = 0u8;
+    for t in terms {
+        let sc = if name == *t {
+            0
+        } else if name.starts_with(t.as_str()) {
+            1
+        } else if name.contains(t.as_str()) {
+            2
+        } else if desc.contains(t.as_str()) {
+            3
+        } else {
+            return None;
+        };
+        worst = worst.max(sc);
+    }
+    Some(worst)
+}
+
+fn show_deb(e: &repo::Entry) {
+    println!(
+        "Package: {}\nVersion: {}\nSource: {}\nSize: {}\nFilename: {}/{}",
+        e.name,
+        e.vstr,
+        akgur::source_label(e),
+        fmt_bytes(e.size as f64),
+        e.uri,
+        e.filename
+    );
+    for g in &e.depends {
+        println!("Depends: {}", resolve::fmt_group(g));
+    }
+    println!("Description: {}\n", e.desc);
+}
+
+fn show_akgur(e: &repo::Entry) {
+    println!(
+        "Package: {}\nVersion: {}\nSource: akgur\nArchitecture: {}\nSize: {}\nURL: {}\nSHA256: {}",
+        e.name,
+        e.vstr,
+        e.arch,
+        fmt_bytes(e.size as f64),
+        akgur::url_of(e),
+        e.sha256.as_deref().unwrap_or("-")
+    );
+    for g in &e.depends {
+        println!("Depends: {}", resolve::fmt_group(g));
+    }
+    println!("Description: {}\n", e.desc);
+}
+
+// Локальный путь или ссылка на пакет -> путь к файлу на диске.
 fn deb_ref_to_path(cfg: &Cfg, s: &str) -> R<PathBuf> {
     if s.starts_with("http://") {
         return Err(format!(
@@ -134,6 +201,10 @@ fn deb_ref_to_path(cfg: &Cfg, s: &str) -> R<PathBuf> {
         }
         Ok(fs::canonicalize(&p).unwrap_or(p))
     }
+}
+
+fn is_pkg_file(s: &str) -> bool {
+    s.ends_with(".deb") || s.ends_with(".akg")
 }
 
 fn run() -> R<i32> {
@@ -183,6 +254,7 @@ fn run() -> R<i32> {
             "--suite" => suite = it.next().ok_or("--suite needs a name")?,
             "--comp" | "--component" => comp = it.next().ok_or("--comp needs a name")?,
             "--no-verify" => repo::set_no_verify(true),
+            "--skip-hash" => akgur::SKIP_HASH.store(true, Ordering::Relaxed),
             "--download-only" => install::DOWNLOAD_ONLY.store(true, Ordering::Relaxed),
             "--no-triggers" => install::NO_TRIGGERS.store(true, Ordering::Relaxed),
             "-y" | "--yes" => cfg.yes = true,
@@ -201,10 +273,10 @@ fn run() -> R<i32> {
         }
     }
 
-    // --repo со ссылкой на .deb = установка одного файла
+    // --repo со ссылкой на пакет = установка одного файла
     let mut real_repos: Vec<String> = Vec::new();
     for r in repos {
-        if r.ends_with(".deb") {
+        if is_pkg_file(&r) {
             files.push(r);
         } else {
             real_repos.push(r);
@@ -233,6 +305,9 @@ fn run() -> R<i32> {
         }
         "update" | "upd" => {
             repo::update(&pre)?;
+            if let Err(e) = akgur::update(&pre) {
+                eprintln!("  {} akgur: {e}", paint("31", "fail"));
+            }
             Ok(0)
         }
         "bench" => {
@@ -254,6 +329,23 @@ fn run() -> R<i32> {
             Ok(0)
         }
         "fix-broken" | "fix" | "repair" => fix::run(&cfg, &pre),
+        "pack" => {
+            let mut dir: Option<String> = None;
+            let mut out: Option<String> = None;
+            let mut ai = args.iter();
+            while let Some(a) = ai.next() {
+                if a == "-o" || a == "--output" {
+                    out = Some(ai.next().ok_or("pack: -o needs a file name")?.clone());
+                } else if dir.is_none() {
+                    dir = Some(a.clone());
+                } else {
+                    return Err("pack: too many arguments".into());
+                }
+            }
+            let dir = dir.ok_or("pack: usage: akg pack <dir> [-o file.akg]")?;
+            akgur::pack(Path::new(&dir), out.as_deref().map(Path::new))?;
+            Ok(0)
+        }
         "install" | "i" | "add" | "reinstall" | "rei" => {
             let re = cmd.starts_with("rei");
             let mut names: Vec<String> = Vec::new();
@@ -262,14 +354,21 @@ fn run() -> R<i32> {
                 if a.starts_with('-') {
                     continue;
                 }
-                if a.ends_with(".deb") {
+                if is_pkg_file(a) {
                     debs.push(a.clone());
                 } else {
-                    names.push(a.clone());
+                    // akgur/<имя>: явный выбор akgur
+                    match a.strip_prefix("akgur/") {
+                        Some(rest_name) => {
+                            akgur::force(rest_name.split('=').next().unwrap_or(rest_name));
+                            names.push(rest_name.to_string());
+                        }
+                        None => names.push(a.clone()),
+                    }
                 }
             }
             if names.is_empty() && debs.is_empty() {
-                return Err(format!("{cmd}: specify packages or a .deb file (-f)"));
+                return Err(format!("{cmd}: specify packages or a package file (-f)"));
             }
             let mut locals: Vec<PathBuf> = Vec::new();
             for d in &debs {
@@ -281,6 +380,25 @@ fn run() -> R<i32> {
                 }
                 if repo::is_custom() || !repo::lists_dir(&pre).exists() {
                     repo::update(&pre)?;
+                }
+                akgur::ensure(&pre);
+                // пакет есть и в Termux, и в akgur: спрашиваем, какой взять
+                if let (Some(ak), Ok(ix)) = (
+                    akgur::load(&pre, &arch()),
+                    repo::Index::load(&pre, &arch()),
+                ) {
+                    let forced = akgur::forced();
+                    for a in &names {
+                        let n = a.split('=').next().unwrap_or(a);
+                        if forced.contains(n) {
+                            continue;
+                        }
+                        if let (Some(t), Some(k)) = (ix.best(n), ak.pkgs.get(n)) {
+                            if akgur::choose_source(n, t, k, cfg.yes) {
+                                akgur::force(n);
+                            }
+                        }
+                    }
                 }
             }
             let reqs: Vec<resolve::Request> = names
@@ -302,6 +420,9 @@ fn run() -> R<i32> {
         }
         "upgrade" | "up" | "upg" | "full-upgrade" => {
             repo::update(&pre)?;
+            if let Err(e) = akgur::update(&pre) {
+                eprintln!("  {} akgur: {e}", paint("31", "fail"));
+            }
             install::run_install(&cfg, Vec::new(), Vec::new(), true)
         }
         "uninstall" | "remove" | "rm" | "un" | "del" => {
@@ -322,6 +443,7 @@ fn run() -> R<i32> {
                 repo::update(&pre)?;
             }
             let idx = repo::Index::load(&pre, &arch())?;
+            let ak = akgur::load(&pre, &arch());
             let sdb = db::StatusDb::load(&cfg.admin().join("status"))?;
             let inst = sdb.installed();
             let terms: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
@@ -331,34 +453,26 @@ fn run() -> R<i32> {
             let mut hits: Vec<(u8, &repo::Entry)> = Vec::new();
             for v in idx.by_name.values() {
                 let Some(e) = v.first() else { continue };
-                let name = e.name.to_lowercase();
-                let desc = e.desc.to_lowercase();
-                let mut worst = 0u8;
-                let mut ok = true;
-                for t in &terms {
-                    let sc = if name == *t {
-                        0
-                    } else if name.starts_with(t.as_str()) {
-                        1
-                    } else if name.contains(t.as_str()) {
-                        2
-                    } else if desc.contains(t.as_str()) {
-                        3
-                    } else {
-                        ok = false;
-                        break;
-                    };
-                    worst = worst.max(sc);
-                }
-                if ok {
-                    hits.push((worst, e));
+                if let Some(s) = match_score(e, &terms) {
+                    hits.push((s, e));
                 }
             }
-            hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+            if let Some(a) = &ak {
+                for e in a.pkgs.values() {
+                    if let Some(s) = match_score(e, &terms) {
+                        hits.push((s, e));
+                    }
+                }
+            }
+            hits.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.name.cmp(&b.1.name))
+                    .then_with(|| akgur::is_akgur(a.1).cmp(&akgur::is_akgur(b.1)))
+            });
             for (_, e) in &hits {
                 println!(
-                    "{}/stable {}{}\n  {}\n",
-                    paint("1;32", &e.name),
+                    "{} {}{}\n  {}\n",
+                    head_of(e),
                     e.vstr,
                     installed_tag(&inst, e),
                     e.desc
@@ -371,15 +485,27 @@ fn run() -> R<i32> {
                 repo::update(&pre)?;
             }
             let idx = repo::Index::load(&pre, &arch())?;
+            let ak = akgur::load(&pre, &arch());
             let sdb = db::StatusDb::load(&cfg.admin().join("status"))?;
             let inst = sdb.installed();
-            let mut names: Vec<&String> = idx.by_name.keys().collect();
-            names.sort();
-            for n in names {
-                let Some(e) = idx.best(n) else { continue };
+            let mut rows: Vec<&repo::Entry> = Vec::new();
+            for v in idx.by_name.values() {
+                if let Some(e) = v.first() {
+                    rows.push(e);
+                }
+            }
+            if let Some(a) = &ak {
+                rows.extend(a.pkgs.values());
+            }
+            rows.sort_by(|a, b| {
+                a.name
+                    .cmp(&b.name)
+                    .then_with(|| akgur::is_akgur(a).cmp(&akgur::is_akgur(b)))
+            });
+            for e in rows {
                 println!(
-                    "{}/stable {} {}{}",
-                    paint("1;32", &e.name),
+                    "{} {} {}{}",
+                    head_of(e),
                     e.vstr,
                     e.arch,
                     installed_tag(&inst, e)
@@ -392,23 +518,27 @@ fn run() -> R<i32> {
                 repo::update(&pre)?;
             }
             let idx = repo::Index::load(&pre, &arch())?;
+            let ak = akgur::load(&pre, &arch());
             for n in &args {
-                match idx.best(n) {
-                    Some(e) => {
-                        println!(
-                            "Package: {}\nVersion: {}\nSize: {}\nFilename: {}/{}",
-                            e.name,
-                            e.vstr,
-                            fmt_bytes(e.size as f64),
-                            e.uri,
-                            e.filename
-                        );
-                        for g in &e.depends {
-                            println!("Depends: {}", resolve::fmt_group(g));
-                        }
-                        println!("Description: {}\n", e.desc);
+                let (only_ak, name) = match n.strip_prefix("akgur/") {
+                    Some(r) => (true, r),
+                    None => (false, n.as_str()),
+                };
+                let mut found = false;
+                if !only_ak {
+                    if let Some(e) = idx.best(name) {
+                        show_deb(e);
+                        found = true;
                     }
-                    None => eprintln!("package '{n}' not found"),
+                }
+                if let Some(a) = &ak {
+                    if let Some(e) = a.pkgs.get(name) {
+                        show_akgur(e);
+                        found = true;
+                    }
+                }
+                if !found {
+                    eprintln!("package '{n}' not found");
                 }
             }
             Ok(0)
@@ -443,12 +573,24 @@ fn run() -> R<i32> {
             let marks = db::Marks::load(&cfg).autos();
             for n in names {
                 let e = &inst[n];
+                let from_akgur = db
+                    .get(n)
+                    .and_then(|s| db::field(s, "Akg-Source"))
+                    .as_deref()
+                    == Some("akgur");
                 let tag = if marks.contains(n) {
                     "[installed,automatic]"
                 } else {
                     "[installed]"
                 };
-                println!("{}/now {} {} {}", paint("1;32", n), e.vstr, e.arch, tag);
+                println!(
+                    "{}/now {} {} {}{}",
+                    paint("1;32", n),
+                    e.vstr,
+                    e.arch,
+                    tag,
+                    if from_akgur { " (akgur)" } else { "" }
+                );
             }
             Ok(0)
         }
@@ -462,7 +604,7 @@ fn run() -> R<i32> {
                         excache::drop_cache(&p);
                         continue;
                     }
-                    if p.extension().map_or(false, |x| x == "deb") {
+                    if p.extension().map_or(false, |x| x == "deb" || x == "akg") {
                         bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
                         if fs::remove_file(&p).is_ok() {
                             n += 1;
